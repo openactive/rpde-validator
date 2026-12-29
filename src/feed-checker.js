@@ -5,8 +5,7 @@ const {
 } = require('@openactive/data-model-validator');
 const { URL } = require('url');
 const FeedLog = require('./feed-log');
-const RpdeNode = require('./rpde-node');
-const Rules = require('./rules');
+const FeedPageChecker = require('./feed-page-checker');
 const LastPageHelper = require('./helpers/last-page-helper');
 const UrlHelper = require('./helpers/url-helper');
 const RpdeErrorType = require('./errors/rpde-error-type');
@@ -22,11 +21,12 @@ class FeedChecker {
     this.firstId = null;
     this.lastId = null;
     this.lastChangeNumber = null;
-    this.httpRules = [];
-    this.pageRules = [];
-    this.preLastPageRules = [];
-    this.lastPageRules = [];
+    this.lastCacheControl = null;
     this.logCallback = options.logCallback;
+    this.isOrdersFeed = options.isOrdersFeed;
+    this.pageChecker = new FeedPageChecker({
+      logMessageCallback: (msg, extra) => this.logMessage(msg, extra),
+    });
 
     this.userAgent = options.userAgent || `RPDE_Validator/${version} (+https://validator.openactive.io/rpde)`;
     this.pageLimit = 20;
@@ -45,19 +45,6 @@ class FeedChecker {
       ) {
         this[param] = options[param];
       }
-    }
-
-    for (let index = 0; index < Rules.http.length; index += 1) {
-      this.httpRules.push(new Rules.http[index]());
-    }
-    for (let index = 0; index < Rules.page.length; index += 1) {
-      this.pageRules.push(new Rules.page[index]());
-    }
-    for (let index = 0; index < Rules.preLastPage.length; index += 1) {
-      this.preLastPageRules.push(new Rules.preLastPage[index]());
-    }
-    for (let index = 0; index < Rules.lastPage.length; index += 1) {
-      this.lastPageRules.push(new Rules.lastPage[index]());
     }
   }
 
@@ -84,8 +71,34 @@ class FeedChecker {
 
   walk(urlOverride) {
     const url = urlOverride || this.url;
-    return this.load(url, false)
-      .then((json) => {
+    return this.load(url)
+      .then((response) => {
+        if (!response) {
+          return null;
+        }
+
+        const {
+          body,
+          json,
+          contentType,
+          cacheControl,
+          status,
+        } = response;
+
+        this.lastCacheControl = cacheControl;
+
+        this.pageChecker.validateRpdePage({
+          url,
+          json,
+          body,
+          pageIndex: this.pageIndex,
+          contentType,
+          cacheControl,
+          status,
+          isOrdersFeed: this.isOrdersFeed,
+          log: this.log,
+        });
+
         if (typeof json !== 'object' || json === null) {
           return null;
         }
@@ -104,33 +117,7 @@ class FeedChecker {
           && json.items instanceof Array
           && json.items.length === 0
         ) {
-          this.logMessage(
-            `${url} is the last page`,
-            {
-              verbosity: 3,
-            },
-          );
           this.isLastPage = true;
-        }
-
-        const node = new RpdeNode(
-          url,
-          json,
-          this.log,
-          this.pageIndex,
-          this.isLastPage,
-        );
-
-        this.logMessage(`Applying page rules to ${url}`);
-
-        for (const rule of this.pageRules) {
-          this.logMessage(
-            `Applying rule ${rule.meta.name} to ${url}`,
-            {
-              verbosity: 2,
-            },
-          );
-          rule.validate(node);
         }
 
         this.lastTimestamp = UrlHelper.getParam('afterTimestamp', json.next, url);
@@ -161,44 +148,30 @@ class FeedChecker {
           ).then(() => this.walk(nextUrl));
         }
 
-        const afterNode = new RpdeNode(
-          this.url,
+        this.pageChecker.validateAfterWalk({
+          url: this.url,
           json,
-          this.log,
-          this.pageIndex,
-          this.isLastPage,
-        );
-
-        for (const rule of this.pageRules) {
-          rule.after(afterNode);
-        }
+          pageIndex: this.pageIndex,
+          cacheControl,
+          isOrdersFeed: this.isOrdersFeed,
+          isLastPage: this.isLastPage,
+          log: this.log,
+        });
 
         return this.testLastPage();
       });
   }
 
   testLastPage() {
-    const preNode = new RpdeNode(
-      this.url,
-      {
-        lastTimestamp: this.lastTimestamp,
-        lastId: this.lastId,
-        lastChangeNumber: this.lastChangeNumber,
-      },
-      this.log,
-    );
-
-    this.logMessage(`Applying pre last page rules to ${this.url}`);
-
-    for (const rule of this.preLastPageRules) {
-      this.logMessage(
-        `Applying rule ${rule.meta.name}`,
-        {
-          verbosity: 2,
-        },
-      );
-      rule.validate(preNode);
-    }
+    this.pageChecker.validatePreLastPage({
+      url: this.url,
+      lastTimestamp: this.lastTimestamp,
+      lastId: this.lastId,
+      lastChangeNumber: this.lastChangeNumber,
+      cacheControl: this.lastCacheControl,
+      isOrdersFeed: this.isOrdersFeed,
+      log: this.log,
+    });
 
     const currentUrl = new URL(this.url);
     let lastPageUrl = `${currentUrl.origin}${currentUrl.pathname}?`;
@@ -221,53 +194,56 @@ class FeedChecker {
     }
 
     if (hasUrl) {
-      return this.load(lastPageUrl, true)
-        .then((json) => {
-          const lastPageNode = new RpdeNode(
-            lastPageUrl,
-            json,
-            this.log,
-            this.pageIndex,
-            true,
-          );
-
-          this.logMessage(`Applying last page rules to ${lastPageUrl}`);
-
-          for (const rule of this.lastPageRules) {
-            this.logMessage(
-              `Applying rule ${rule.meta.name} to ${lastPageUrl}`,
-              {
-                verbosity: 2,
-              },
-            );
-            rule.validate(lastPageNode);
+      return this.load(lastPageUrl)
+        .then((response) => {
+          if (!response) {
+            return null;
           }
 
-          if (typeof json === 'object' && typeof json.next !== 'undefined') {
-            const nextUrlRaw = UrlHelper.deriveUrl(json.next, lastPageUrl);
+          this.pageChecker.validateRpdePage({
+            url: lastPageUrl,
+            json: response.json,
+            body: response.body,
+            pageIndex: this.pageIndex,
+            contentType: response.contentType,
+            cacheControl: response.cacheControl,
+            status: response.status,
+            isOrdersFeed: this.isOrdersFeed,
+            isLastPage: true,
+            log: this.log,
+          });
 
-            return this.load(nextUrlRaw, true)
-              .then((nextJson) => {
-                const nextNode = new RpdeNode(
-                  nextUrlRaw,
-                  nextJson,
-                  this.log,
-                  this.pageIndex,
-                  true,
-                );
-                nextNode.previousNode = lastPageNode;
+          if (
+            typeof response.json === 'object'
+            && response.json !== null
+            && typeof response.json.next !== 'undefined'
+          ) {
+            const nextUrlRaw = UrlHelper.deriveUrl(response.json.next, lastPageUrl);
 
-                this.logMessage(`Applying last page rules to ${nextUrlRaw}`);
-
-                for (const rule of this.lastPageRules) {
-                  this.logMessage(
-                    `Applying rule ${rule.meta.name} to ${nextUrlRaw}`,
-                    {
-                      verbosity: 2,
-                    },
-                  );
-                  rule.validate(nextNode);
+            return this.load(nextUrlRaw)
+              .then((nextResponse) => {
+                if (!nextResponse) {
+                  return null;
                 }
+
+                this.pageChecker.validateRpdePage({
+                  url: nextUrlRaw,
+                  json: nextResponse.json,
+                  body: nextResponse.body,
+                  pageIndex: this.pageIndex,
+                  contentType: nextResponse.contentType,
+                  cacheControl: nextResponse.cacheControl,
+                  status: nextResponse.status,
+                  isOrdersFeed: this.isOrdersFeed,
+                  isLastPage: true,
+                  previousPage: {
+                    url: lastPageUrl,
+                    json: response.json,
+                  },
+                  log: this.log,
+                });
+
+                return null;
               });
           }
           return null;
@@ -276,7 +252,7 @@ class FeedChecker {
     return null;
   }
 
-  load(url, isLastPage) {
+  load(url) {
     this.logMessage(`Loading ${url}...`);
     this.log.addPage(url);
     const options = {
@@ -293,38 +269,19 @@ class FeedChecker {
       },
     ).then(
       (body) => {
-        const node = new RpdeNode(
-          url,
-          {
-            contentType: res.headers.get('content-type'),
-            cacheControl: res.headers.get('cache-control'),
-            status: res.status,
-            body,
-          },
-          this.log,
-          undefined,
-          isLastPage,
-        );
-
-        this.logMessage(`Applying HTTP rules to ${url}`);
-
-        for (const rule of this.httpRules) {
-          this.logMessage(
-            `Applying rule ${rule.meta.name} to ${url}`,
-            {
-              verbosity: 2,
-            },
-          );
-          rule.validate(node);
-        }
-
         let json;
         try {
           json = JSON.parse(body);
         } catch (e) {
-          return null;
+          json = null;
         }
-        return json;
+        return {
+          body,
+          json,
+          contentType: res.headers.get('content-type'),
+          cacheControl: res.headers.get('cache-control'),
+          status: res.status,
+        };
       },
     ).catch(
       (e) => {
